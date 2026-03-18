@@ -10,7 +10,6 @@ import torch.nn as nn
 from torch.distributions import Normal
 
 from rsl_rl.utils import resolve_nn_activation
-from isaaclab.pointnet.log.classification.pointnet2_ssg_wo_normals.pointnet2_cls_ssg import get_model as PointNet2ClsMsg
 
 
 class ActorCritic(nn.Module):
@@ -26,13 +25,9 @@ class ActorCritic(nn.Module):
         activation="elu",
         init_noise_std=1.0,
         noise_std_type: str = "scalar",
-        use_pointnet: bool = True,
-        pointnet_num_points: int = 1024,
-        image_feature_dim: int = 512,
-        pointnet_feature_dim: int = 1024,
-        pointnet_checkpoint: str = "/home/robo/code/IsaacLab/best_model.pth",
         **kwargs,
     ):
+        # test
         if kwargs:
             print(
                 "ActorCritic.__init__ got unexpected arguments, which will be ignored: "
@@ -41,29 +36,9 @@ class ActorCritic(nn.Module):
         super().__init__()
         activation = resolve_nn_activation(activation)
 
-        self.use_pointnet = use_pointnet
-        self.pointnet_num_points = pointnet_num_points
-        self.pointnet_feature_dim = pointnet_feature_dim
-        self.image_feature_dim = image_feature_dim
-        self.pc_flat_dim = pointnet_num_points * 3
-
-        if self.use_pointnet:
-            self.point_encoder = self._build_pointnet_encoder(pointnet_checkpoint)
-
-            # observation 默认格式：
-            # [image_feature(512), pointcloud_flat(3072)]
-            self.other_actor_obs_dim = num_actor_obs - self.pc_flat_dim
-            self.other_critic_obs_dim = num_critic_obs - self.pc_flat_dim
-
-            mlp_input_dim_a = self.other_actor_obs_dim + self.pointnet_feature_dim
-            mlp_input_dim_c = self.other_critic_obs_dim + self.pointnet_feature_dim
-        else:
-            mlp_input_dim_a = num_actor_obs
-            mlp_input_dim_c = num_critic_obs
-        
-        # mlp_input_dim_a = num_actor_obs
+        mlp_input_dim_a = num_actor_obs
         print("num_actor_obs:", num_actor_obs)
-        # mlp_input_dim_c = num_critic_obs
+        mlp_input_dim_c = num_critic_obs
         print("num_critic_obs:", num_critic_obs)
         # Policy
         actor_layers = []
@@ -106,47 +81,6 @@ class ActorCritic(nn.Module):
         # disable args validation for speedup
         Normal.set_default_validate_args(False)
 
-    def _build_pointnet_encoder(self, ckpt_path: str):
-        classifier = PointNet2ClsMsg(num_class=40, normal_channel=False)
-
-        checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        state_dict = checkpoint["model_state_dict"]
-        classifier.load_state_dict(state_dict, strict=False)
-
-        class PointNet2Encoder(nn.Module):
-            def __init__(self, base_model):
-                super().__init__()
-                self.sa1 = base_model.sa1
-                self.sa2 = base_model.sa2
-                self.sa3 = base_model.sa3
-
-            def forward(self, xyz):
-                B, _, _ = xyz.shape
-                norm = None
-                l1_xyz, l1_points = self.sa1(xyz, norm)
-                l2_xyz, l2_points = self.sa2(l1_xyz, l1_points)
-                l3_xyz, l3_points = self.sa3(l2_xyz, l2_points)
-                features = l3_points.view(B, 1024)
-                return features
-
-        encoder = PointNet2Encoder(classifier)
-        return encoder
-    
-    def _encode_observations(self, observations):
-        if not self.use_pointnet:
-            return observations
-
-        other_obs = observations[:, :-self.pc_flat_dim]
-        pc_flat = observations[:, -self.pc_flat_dim:]
-
-        pc = pc_flat.view(pc_flat.shape[0], self.pointnet_num_points, 3)
-        pc = pc.permute(0, 2, 1).contiguous()  # [B, 3, N]
-
-        pc_feat = self.point_encoder(pc)
-
-        fused_obs = torch.cat([other_obs, pc_feat], dim=-1)
-        return fused_obs
-    
     @staticmethod
     # not used at the moment
     def init_weights(sequential, scales):
@@ -174,14 +108,16 @@ class ActorCritic(nn.Module):
         return self.distribution.entropy().sum(dim=-1)
 
     def update_distribution(self, observations):
-        observations = self._encode_observations(observations)
+        # compute mean
         mean = self.actor(observations)
+        # compute standard deviation
         if self.noise_std_type == "scalar":
             std = self.std.expand_as(mean)
         elif self.noise_std_type == "log":
             std = torch.exp(self.log_std).expand_as(mean)
         else:
             raise ValueError(f"Unknown standard deviation type: {self.noise_std_type}. Should be 'scalar' or 'log'")
+        # create distribution
         self.distribution = Normal(mean, std)
 
     def act(self, observations, **kwargs):
