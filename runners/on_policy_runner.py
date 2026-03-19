@@ -28,8 +28,7 @@ class OnPolicyRunner:
     """On-policy runner for training and evaluation."""
 
     def __init__(self, env: VecEnv, train_cfg: dict, log_dir: str | None = None, device="cpu"):
-        
-        # test
+
         self.cfg = train_cfg
         self.alg_cfg = train_cfg["algorithm"]
         self.policy_cfg = train_cfg["policy"]
@@ -132,6 +131,13 @@ class OnPolicyRunner:
         self.tot_time = 0
         self.current_learning_iteration = 0
         self.git_status_repos = [rsl_rl.__file__]
+
+    def _is_main_process(self) -> bool:
+        return (not self.is_distributed) or (self.gpu_global_rank == 0)
+
+    def _log(self, msg: str):
+        if self._is_main_process():
+            print(msg)
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False):  # noqa: C901
         # initialize writer
@@ -278,13 +284,13 @@ class OnPolicyRunner:
             # Clear episode infos
             ep_infos.clear()
             # Save code state
-            if it == start_iter and not self.disable_logs:
-                # obtain all the diff files
-                git_file_paths = store_code_state(self.log_dir, self.git_status_repos)
-                # if possible store them to wandb
-                if self.logger_type in ["wandb", "neptune"] and git_file_paths:
-                    for path in git_file_paths:
-                        self.writer.save_file(path)
+            # if it == start_iter and not self.disable_logs:
+            #     # obtain all the diff files
+            #     git_file_paths = store_code_state(self.log_dir, self.git_status_repos)
+            #     # if possible store them to wandb
+            #     if self.logger_type in ["wandb", "neptune"] and git_file_paths:
+            #         for path in git_file_paths:
+            #             self.writer.save_file(path)
 
         # Save the final model after training
         if self.log_dir is not None and not self.disable_logs:
@@ -427,9 +433,21 @@ class OnPolicyRunner:
             self.writer.save_model(path, self.current_learning_iteration)
 
     def load(self, path: str, load_optimizer: bool = True):
-        loaded_dict = torch.load(path, weights_only=False)
-        # -- Load model
-        resumed_training = self.alg.policy.load_state_dict(loaded_dict["model_state_dict"])
+        self._log("=" * 120)
+        self._log(f"[RESUME LOAD] strict resume loading from: {path}")
+
+        loaded_dict = torch.load(path, map_location=self.device, weights_only=False)
+
+        try:
+            resumed_training = self.alg.policy.load_state_dict(loaded_dict["model_state_dict"])
+        except RuntimeError as e:
+            self._log(f"[RESUME LOAD] strict load failed.")
+            self._log(f"[RESUME LOAD] This usually means model structure changed.")
+            self._log(f"[RESUME LOAD] If you want partial finetune loading, call load_for_finetune(...) instead.")
+            raise e
+
+        self._log(f"[RESUME LOAD] model loaded successfully.")
+
         # -- Load RND model if used
         if self.alg.rnd:
             self.alg.rnd.load_state_dict(loaded_dict["rnd_state_dict"])
@@ -456,6 +474,211 @@ class OnPolicyRunner:
         if resumed_training:
             self.current_learning_iteration = loaded_dict["iter"]
         return loaded_dict["infos"]
+
+    def load_for_stagewise_pointnet_finetune(self, path: str, keep_iteration: bool = True):
+        loaded_dict = torch.load(path, weights_only=False)
+
+        print("=" * 120)
+        print("[STAGEWISE LOAD] Start stagewise PointNet finetune load")
+        print(f"[STAGEWISE LOAD] checkpoint path: {path}")
+        print(f"[STAGEWISE LOAD] checkpoint iter: {loaded_dict.get('iter', 'N/A')}")
+
+        # 1) 严格加载模型权重
+        print("[STAGEWISE LOAD] strict-loading model_state_dict ...")
+        resumed_training = self.alg.policy.load_state_dict(loaded_dict["model_state_dict"], strict=True)
+        print(f"[STAGEWISE LOAD] model strict load done, resumed_training={resumed_training}")
+
+        # 2) observation normalizer：如果你未来开 empirical_normalization，可以一起恢复
+        if self.empirical_normalization:
+            if "obs_norm_state_dict" in loaded_dict and "privileged_obs_norm_state_dict" in loaded_dict:
+                self.obs_normalizer.load_state_dict(loaded_dict["obs_norm_state_dict"])
+                self.privileged_obs_normalizer.load_state_dict(loaded_dict["privileged_obs_norm_state_dict"])
+                print("[STAGEWISE LOAD] observation normalizers loaded.")
+            else:
+                print("[STAGEWISE LOAD] observation normalizer states not found, skip.")
+
+        else:
+            print("[STAGEWISE LOAD] empirical_normalization=False, skip observation normalizer loading.")
+
+        # 3) RND：一般你现在没用到；如果将来用了且结构没变，可以恢复模型，但先不恢复 optimizer
+        if self.alg.rnd and "rnd_state_dict" in loaded_dict:
+            self.alg.rnd.load_state_dict(loaded_dict["rnd_state_dict"])
+            print("[STAGEWISE LOAD] RND model loaded.")
+        else:
+            print("[STAGEWISE LOAD] skip RND loading.")
+
+        # 4) 关键：不要恢复 optimizer
+        print("[STAGEWISE LOAD] optimizer state is NOT loaded.")
+        print("[STAGEWISE LOAD] reason: param groups may change when pointnet_trainable_parts changes.")
+
+        # 5) iteration 是否接着走
+        if keep_iteration and "iter" in loaded_dict:
+            self.current_learning_iteration = int(loaded_dict["iter"])
+            print(f"[STAGEWISE LOAD] current_learning_iteration restored to {self.current_learning_iteration}.")
+        else:
+            self.current_learning_iteration = 0
+            print("[STAGEWISE LOAD] current_learning_iteration reset to 0.")
+
+        # 6) 打印 PointNet 当前解冻情况
+        if hasattr(self.alg.policy, "_pointnet_stage_trainable"):
+            print(f"[STAGEWISE LOAD] pointnet trainable stages: {self.alg.policy._pointnet_stage_trainable}")
+
+        # 7) 打印当前 optimizer param groups，确认 sa3 已经进 optimizer
+        print(f"[STAGEWISE LOAD] optimizer param groups: {len(self.alg.optimizer.param_groups)}")
+        for i, param_group in enumerate(self.alg.optimizer.param_groups):
+            lr = param_group.get("lr", None)
+            lr_scale = param_group.get("lr_scale", None)
+            n_params = sum(p.numel() for p in param_group["params"])
+            print(
+                f"[STAGEWISE LOAD] group[{i}] "
+                f"lr={lr}, lr_scale={lr_scale}, num_params={n_params}"
+            )
+
+        print("[STAGEWISE LOAD] Done.")
+        print("=" * 120)
+
+        return loaded_dict.get("infos", None)
+
+    def load_for_finetune(
+        self,
+        path: str,
+        load_obs_normalizer: bool = False,
+        load_rnd: bool = False,
+        reset_iteration: bool = True,
+    ):
+        """Partially load a checkpoint for finetuning when model structure changed.
+
+        Rules:
+        - only load keys that exist in current model and have the same shape
+        - do NOT load optimizer state
+        - by default do NOT load obs normalizer / rnd
+        - by default reset current_learning_iteration to 0
+        """
+        self._log("=" * 120)
+        self._log(f"[FINETUNE LOAD] Start partial checkpoint loading")
+        self._log(f"[FINETUNE LOAD] checkpoint path: {path}")
+
+        loaded_dict = torch.load(path, map_location=self.device, weights_only=False)
+
+        ckpt_iter = loaded_dict.get("iter", None)
+        self._log(f"[FINETUNE LOAD] checkpoint iter: {ckpt_iter}")
+
+        if "model_state_dict" not in loaded_dict:
+            raise KeyError(f"[FINETUNE LOAD] 'model_state_dict' not found in checkpoint: {path}")
+
+        ckpt_model_dict = loaded_dict["model_state_dict"]
+        current_model_dict = self.alg.policy.state_dict()
+
+        self._log(f"[FINETUNE LOAD] checkpoint model keys: {len(ckpt_model_dict)}")
+        self._log(f"[FINETUNE LOAD] current model keys:    {len(current_model_dict)}")
+
+        matched = {}
+        skipped_not_in_current = []
+        shape_mismatch = []
+        missing_in_ckpt = []
+
+        # 1) scan checkpoint keys
+        for k, v in ckpt_model_dict.items():
+            if k not in current_model_dict:
+                skipped_not_in_current.append(k)
+                continue
+
+            if current_model_dict[k].shape != v.shape:
+                shape_mismatch.append((k, tuple(v.shape), tuple(current_model_dict[k].shape)))
+                continue
+
+            matched[k] = v
+
+        # 2) scan current model keys that are absent in checkpoint
+        ckpt_key_set = set(ckpt_model_dict.keys())
+        for k in current_model_dict.keys():
+            if k not in ckpt_key_set:
+                missing_in_ckpt.append(k)
+
+        self._log(f"[FINETUNE LOAD] matched keys:                {len(matched)}")
+        self._log(f"[FINETUNE LOAD] skipped (not in current):    {len(skipped_not_in_current)}")
+        self._log(f"[FINETUNE LOAD] shape mismatch:              {len(shape_mismatch)}")
+        self._log(f"[FINETUNE LOAD] missing in checkpoint:       {len(missing_in_ckpt)}")
+
+        # 3) load matched weights
+        current_model_dict.update(matched)
+        load_result = self.alg.policy.load_state_dict(current_model_dict, strict=True)
+        self._log(f"[FINETUNE LOAD] partial model load done.")
+        self._log(f"[FINETUNE LOAD] load_state_dict result: {load_result}")
+
+        # 4) print examples
+        def _print_examples(title, items, max_items=20):
+            if len(items) == 0:
+                return
+            self._log(f"[FINETUNE LOAD] {title} (showing up to {max_items}):")
+            for item in items[:max_items]:
+                self._log(f"    {item}")
+
+        _print_examples("skipped keys not in current model", skipped_not_in_current)
+        _print_examples("missing keys in checkpoint", missing_in_ckpt)
+        _print_examples("shape mismatch keys", shape_mismatch)
+
+        # 5) optional: load observation normalizer
+        if load_obs_normalizer and self.empirical_normalization:
+            self._log(f"[FINETUNE LOAD] try loading observation normalizers...")
+            if "obs_norm_state_dict" in loaded_dict:
+                try:
+                    self.obs_normalizer.load_state_dict(loaded_dict["obs_norm_state_dict"])
+                    self._log(f"[FINETUNE LOAD] obs_normalizer loaded.")
+                except Exception as e:
+                    self._log(f"[FINETUNE LOAD] obs_normalizer load failed: {repr(e)}")
+            else:
+                self._log(f"[FINETUNE LOAD] obs_norm_state_dict not found in checkpoint.")
+
+            if "privileged_obs_norm_state_dict" in loaded_dict:
+                try:
+                    self.privileged_obs_normalizer.load_state_dict(loaded_dict["privileged_obs_norm_state_dict"])
+                    self._log(f"[FINETUNE LOAD] privileged_obs_normalizer loaded.")
+                except Exception as e:
+                    self._log(f"[FINETUNE LOAD] privileged_obs_normalizer load failed: {repr(e)}")
+            else:
+                self._log(f"[FINETUNE LOAD] privileged_obs_norm_state_dict not found in checkpoint.")
+        else:
+            self._log(f"[FINETUNE LOAD] skip observation normalizer loading.")
+
+        # 6) optional: load RND
+        if load_rnd and self.alg.rnd:
+            self._log(f"[FINETUNE LOAD] try loading RND...")
+            if "rnd_state_dict" in loaded_dict:
+                try:
+                    self.alg.rnd.load_state_dict(loaded_dict["rnd_state_dict"])
+                    self._log(f"[FINETUNE LOAD] RND loaded.")
+                except Exception as e:
+                    self._log(f"[FINETUNE LOAD] RND load failed: {repr(e)}")
+            else:
+                self._log(f"[FINETUNE LOAD] rnd_state_dict not found in checkpoint.")
+        else:
+            self._log(f"[FINETUNE LOAD] skip RND loading.")
+
+        # 7) DO NOT load optimizer
+        self._log(f"[FINETUNE LOAD] optimizer state is NOT loaded (finetune mode).")
+
+        # 8) reset or keep iteration
+        if reset_iteration:
+            self.current_learning_iteration = 0
+            self._log(f"[FINETUNE LOAD] current_learning_iteration reset to 0.")
+        else:
+            self.current_learning_iteration = loaded_dict.get("iter", 0)
+            self._log(f"[FINETUNE LOAD] current_learning_iteration restored to {self.current_learning_iteration}.")
+
+        # 9) helpful summary for point encoder
+        point_encoder_missing = [k for k in missing_in_ckpt if k.startswith("point_encoder.")]
+        if len(point_encoder_missing) > 0:
+            self._log(f"[FINETUNE LOAD] point_encoder keys missing from old checkpoint: {len(point_encoder_missing)}")
+            self._log(f"[FINETUNE LOAD] these layers keep CURRENT initialization and will train from scratch / current init.")
+
+        self._log(f"[FINETUNE LOAD] Done.")
+        self._log("=" * 120)
+
+        if hasattr(self.alg.policy, "_pointnet_stage_trainable"):
+            self._log(f"[FINETUNE LOAD] pointnet trainable stages: {self.alg.policy._pointnet_stage_trainable}")
+
+        return loaded_dict.get("infos", None)
 
     def get_inference_policy(self, device=None):
         self.eval_mode()  # switch to evaluation mode (dropout for example)

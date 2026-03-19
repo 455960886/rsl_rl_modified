@@ -95,7 +95,34 @@ class PPO:
         self.policy = policy
         self.policy.to(self.device)
         # Create optimizer
-        self.optimizer = optim.Adam(self.policy.parameters(), lr=learning_rate)
+        if hasattr(self.policy, "point_encoder"):
+            pointnet_params = [p for p in self.policy.point_encoder.parameters() if p.requires_grad]
+            pointnet_param_ids = {id(p) for p in pointnet_params}
+            other_params = [p for p in self.policy.parameters() if id(p) not in pointnet_param_ids and p.requires_grad]
+
+            param_groups = []
+            if len(other_params) > 0:
+                param_groups.append({
+                    "params": other_params,
+                    "lr": learning_rate,
+                    "lr_scale": 1.0,
+                })
+            if len(pointnet_params) > 0:
+                param_groups.append({
+                    "params": pointnet_params,
+                    "lr": learning_rate * 0.1,
+                    "lr_scale": 0.1,
+                })
+
+            self.optimizer = optim.Adam(param_groups)
+        else:
+            self.optimizer = optim.Adam(
+                [{
+                    "params": [p for p in self.policy.parameters() if p.requires_grad],
+                    "lr": learning_rate,
+                    "lr_scale": 1.0,
+                }]
+            )
         # Create rollout storage
         self.storage: RolloutStorage = None  # type: ignore
         self.transition = RolloutStorage.Transition()
@@ -114,6 +141,10 @@ class PPO:
         self.schedule = schedule
         self.learning_rate = learning_rate
         self.normalize_advantage_per_mini_batch = normalize_advantage_per_mini_batch
+        # debug print control
+        self.enable_pointnet_debug_logs = False   # True时打印，False时不打印
+        self.debug_grad_print_every = 1           # 每多少个 mini-batch 打印一次
+        self.debug_grad_step = 0
 
     def init_storage(
         self, training_type, num_envs, num_transitions_per_env, actor_obs_shape, critic_obs_shape, actions_shape
@@ -302,7 +333,8 @@ class PPO:
 
                     # Update the learning rate for all parameter groups
                     for param_group in self.optimizer.param_groups:
-                        param_group["lr"] = self.learning_rate
+                        lr_scale = param_group.get("lr_scale", 1.0)
+                        param_group["lr"] = self.learning_rate * lr_scale
 
             # Surrogate loss
             ratio = torch.exp(actions_log_prob_batch - torch.squeeze(old_actions_log_prob_batch))
@@ -373,6 +405,31 @@ class PPO:
             # -- For PPO
             self.optimizer.zero_grad()
             loss.backward()
+
+            # ===== debug print switch =====
+            self.debug_grad_step += 1
+            do_debug_print = self.enable_pointnet_debug_logs
+            do_debug_print = do_debug_print and (self.debug_grad_step % self.debug_grad_print_every == 0)
+            do_debug_print = do_debug_print and ((not self.is_multi_gpu) or (self.gpu_global_rank == 0))
+
+            if do_debug_print and hasattr(self.policy, "point_encoder"):
+                print("\n" + "=" * 120)
+                print(f"[DEBUG][grad] mini-batch step = {self.debug_grad_step}")
+                for name, p in self.policy.named_parameters():
+                    if "point_encoder" in name:
+                        if p.grad is None:
+                            print(f"[grad] {name}: grad=None")
+                        else:
+                            print(
+                                f"[grad] {name}: "
+                                f"shape={tuple(p.shape)}, "
+                                f"abs_mean={p.grad.abs().mean().item():.6e}, "
+                                f"mean={p.grad.mean().item():.6e}, "
+                                f"norm={p.grad.norm().item():.6e}, "
+                                f"max={p.grad.abs().max().item():.6e}"
+                            )
+                print("=" * 120)
+                    
             # -- For RND
             if self.rnd:
                 self.rnd_optimizer.zero_grad()  # type: ignore
@@ -384,11 +441,37 @@ class PPO:
 
             # Apply the gradients
             # -- For PPO
+            # ===== debug: save ALL old point_encoder params =====
+            old_point_encoder_params = {}
+            if do_debug_print and hasattr(self.policy, "point_encoder"):
+                for name, p in self.policy.named_parameters():
+                    if "point_encoder" in name:
+                        old_point_encoder_params[name] = p.detach().clone()
+
+            # -- For PPO
             nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
             self.optimizer.step()
+
+            # ===== debug: print ALL point_encoder param changes =====
+            if do_debug_print and len(old_point_encoder_params) > 0:
+                print("\n" + "-" * 120)
+                print(f"[DEBUG][param] mini-batch step = {self.debug_grad_step}")
+                named_params_dict = dict(self.policy.named_parameters())
+                for name, old_param in old_point_encoder_params.items():
+                    new_param = named_params_dict[name].detach()
+                    delta = new_param - old_param
+                    print(
+                        f"[param] {name}: "
+                        f"delta_abs_mean={delta.abs().mean().item():.6e}, "
+                        f"delta_mean={delta.mean().item():.6e}, "
+                        f"delta_norm={delta.norm().item():.6e}, "
+                        f"new_abs_mean={new_param.abs().mean().item():.6e}"
+                    )
+                print("-" * 120)
+
             # -- For RND
             if self.rnd_optimizer:
-                self.rnd_optimizer.step()
+                self.rnd_optimizer.step() 
 
             # Store the losses
             mean_value_loss += value_loss.item()

@@ -193,7 +193,7 @@ class RolloutStorage:
         if self.privileged_observations is not None:
             privileged_observations = self.privileged_observations.flatten(0, 1)
         else:
-            privileged_observations = observations
+            privileged_observations = None
 
         actions = self.actions.flatten(0, 1)
         values = self.values.flatten(0, 1)
@@ -219,7 +219,10 @@ class RolloutStorage:
                 # Create the mini-batch
                 # -- Core
                 obs_batch = observations[batch_idx]
-                privileged_observations_batch = privileged_observations[batch_idx]
+                if privileged_observations is not None:
+                    privileged_observations_batch = privileged_observations[batch_idx]
+                else:
+                    privileged_observations_batch = obs_batch
                 actions_batch = actions[batch_idx]
 
                 # -- For PPO
