@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Normal
+from torchvision import models
 
 from rsl_rl.utils import resolve_nn_activation
 from isaaclab.pointnet.log.classification.pointnet2_ssg_wo_normals.pointnet2_cls_ssg import get_model as PointNet2ClsMsg
@@ -27,11 +28,16 @@ class ActorCritic(nn.Module):
         activation="elu",
         init_noise_std=1.0,
         noise_std_type: str = "scalar",
+        use_resnet: bool = True,
+        resnet_model_name: str = "resnet18",
+        resnet_input_height: int = 360,
+        resnet_input_width: int = 640,
         use_pointnet: bool = True,
         pointnet_num_points: int = 1024,
         image_feature_dim: int = 512,
         pointnet_feature_dim: int = 1024,
         pointnet_checkpoint: str = "/home/robo/code/IsaacLab/best_model.pth",
+        resnet_trainable_parts="layer4",
         pointnet_trainable_parts="sa3",
         # pointnet_trainable_parts="none",
         # pointnet_trainable_parts=("sa2", "sa3"),
@@ -49,6 +55,12 @@ class ActorCritic(nn.Module):
         super().__init__()
         activation = resolve_nn_activation(activation)
 
+        self.use_resnet = use_resnet
+        self.resnet_model_name = resnet_model_name
+        self.resnet_input_height = resnet_input_height
+        self.resnet_input_width = resnet_input_width
+        self.raw_image_flat_dim = resnet_input_height * resnet_input_width * 3
+        self.resnet_trainable_parts = resnet_trainable_parts
         self.use_pointnet = use_pointnet
         self.pointnet_num_points = pointnet_num_points
         self.pointnet_feature_dim = pointnet_feature_dim
@@ -58,25 +70,27 @@ class ActorCritic(nn.Module):
         self.normalize_image_feature = normalize_image_feature
         self.normalize_point_feature = normalize_point_feature
         self.feature_norm_eps = feature_norm_eps
+        self._resnet_stage_trainable = {"stem": True, "layer1": True, "layer2": True, "layer3": True, "layer4": True}
         self._pointnet_stage_trainable = {"sa1": True, "sa2": True, "sa3": True}
         self._encoded_obs_cache_input = None
         self._encoded_obs_cache_output = None
         self._encoded_obs_cache_training = None
 
+        if self.use_resnet:
+            self.resnet_encoder = self._build_resnet_encoder(self.resnet_model_name)
+            self._configure_resnet_trainable_parts(self.resnet_trainable_parts)
         if self.use_pointnet:
             self.point_encoder = self._build_pointnet_encoder(pointnet_checkpoint)
             self._configure_pointnet_trainable_parts(self.pointnet_trainable_parts)
 
-            # observation 默认格式：
-            # [image_feature(512), pointcloud_flat(3072)]
-            self.other_actor_obs_dim = num_actor_obs - self.pc_flat_dim
-            self.other_critic_obs_dim = num_critic_obs - self.pc_flat_dim
-
-            mlp_input_dim_a = self.other_actor_obs_dim + self.pointnet_feature_dim
-            mlp_input_dim_c = self.other_critic_obs_dim + self.pointnet_feature_dim
-        else:
-            mlp_input_dim_a = num_actor_obs
-            mlp_input_dim_c = num_critic_obs
+        mlp_input_dim_a = num_actor_obs
+        mlp_input_dim_c = num_critic_obs
+        if self.use_resnet:
+            mlp_input_dim_a = mlp_input_dim_a - self.raw_image_flat_dim + self.image_feature_dim
+            mlp_input_dim_c = mlp_input_dim_c - self.raw_image_flat_dim + self.image_feature_dim
+        if self.use_pointnet:
+            mlp_input_dim_a = mlp_input_dim_a - self.pc_flat_dim + self.pointnet_feature_dim
+            mlp_input_dim_c = mlp_input_dim_c - self.pc_flat_dim + self.pointnet_feature_dim
         print("num_actor_obs:", num_actor_obs)
         print("num_critic_obs:", num_critic_obs)
         # Policy
@@ -145,7 +159,84 @@ class ActorCritic(nn.Module):
 
         encoder = PointNet2Encoder(classifier)
         return encoder
-    
+
+    def _build_resnet_encoder(self, model_name: str):
+        resnet_weights = {
+            "resnet18": "ResNet18_Weights.IMAGENET1K_V1",
+            "resnet34": "ResNet34_Weights.IMAGENET1K_V1",
+            "resnet50": "ResNet50_Weights.IMAGENET1K_V1",
+            "resnet101": "ResNet101_Weights.IMAGENET1K_V1",
+        }
+        base_model = getattr(models, model_name)(weights=resnet_weights[model_name])
+
+        class ResNetEncoder(nn.Module):
+            def __init__(self, model):
+                super().__init__()
+                self.stem = nn.Sequential(model.conv1, model.bn1, model.relu, model.maxpool)
+                self.layer1 = model.layer1
+                self.layer2 = model.layer2
+                self.layer3 = model.layer3
+                self.layer4 = model.layer4
+                self.avgpool = model.avgpool
+                self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1), persistent=False)
+                self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1), persistent=False)
+
+            def forward(self, images):
+                x = images.permute(0, 3, 1, 2).float() / 255.0
+                x = (x - self.mean) / self.std
+                x = self.stem(x)
+                x = self.layer1(x)
+                x = self.layer2(x)
+                x = self.layer3(x)
+                x = self.layer4(x)
+                x = self.avgpool(x)
+                return torch.flatten(x, 1)
+
+        return ResNetEncoder(base_model)
+
+    def _configure_resnet_trainable_parts(self, trainable_parts):
+        """Control which ResNet stages are trainable."""
+        if not self.use_resnet:
+            return
+
+        valid = {"stem", "layer1", "layer2", "layer3", "layer4"}
+
+        if isinstance(trainable_parts, str):
+            if trainable_parts == "all":
+                selected = valid
+            elif trainable_parts == "none":
+                selected = set()
+            else:
+                selected = {trainable_parts}
+        else:
+            selected = set(trainable_parts)
+
+        unknown = selected - valid
+        if unknown:
+            raise ValueError(f"Unknown resnet_trainable_parts: {unknown}. Valid choices are {valid}, 'all', 'none'.")
+
+        self._resnet_stage_trainable = {stage_name: stage_name in selected for stage_name in valid}
+
+        for stage_name in ["stem", "layer1", "layer2", "layer3", "layer4"]:
+            stage_module = getattr(self.resnet_encoder, stage_name)
+            requires_grad = self._resnet_stage_trainable[stage_name]
+            for p in stage_module.parameters():
+                p.requires_grad = requires_grad
+
+        self._apply_resnet_train_eval_mode()
+        print("[ResNet trainable parts]", self._resnet_stage_trainable)
+
+    def _apply_resnet_train_eval_mode(self):
+        if not self.use_resnet:
+            return
+
+        for stage_name in ["stem", "layer1", "layer2", "layer3", "layer4"]:
+            stage_module = getattr(self.resnet_encoder, stage_name)
+            if self._resnet_stage_trainable[stage_name]:
+                stage_module.train(self.training)
+            else:
+                stage_module.eval()
+
     def _configure_pointnet_trainable_parts(self, trainable_parts):
         """Control which PointNet stages are trainable.
 
@@ -210,19 +301,39 @@ class ActorCritic(nn.Module):
         self._encoded_obs_cache_training = None
 
     def _encode_observations(self, observations):
-        if not self.use_pointnet:
+        if not self.use_resnet and not self.use_pointnet:
             return observations
 
-        # 当前真实顺序:
-        # [image_feature(512), pointcloud_flat(1024*3), joint_pos(5)]
-        img_feat = observations[:, :self.image_feature_dim]
-        pc_flat = observations[:, self.image_feature_dim:self.image_feature_dim + self.pc_flat_dim]
-        tail_obs = observations[:, self.image_feature_dim + self.pc_flat_dim:]
+        offset = 0
 
-        # raw point cloud -> PointNet
-        pc = pc_flat.view(pc_flat.shape[0], self.pointnet_num_points, 3)
-        pc = pc.permute(0, 2, 1).contiguous()  # [B, 3, N]
-        pc_feat = self.point_encoder(pc)
+        if self.use_resnet:
+            img_start = offset
+            img_flat = observations[:, offset:offset + self.raw_image_flat_dim]
+            offset += self.raw_image_flat_dim
+            img_end = offset
+            images = img_flat.view(img_flat.shape[0], self.resnet_input_height, self.resnet_input_width, 3)
+            img_feat = self.resnet_encoder(images)
+        else:
+            img_start = offset
+            img_feat = observations[:, offset:offset + self.image_feature_dim]
+            offset += self.image_feature_dim
+            img_end = offset
+
+        if self.use_pointnet:
+            pc_start = offset
+            pc_flat = observations[:, offset:offset + self.pc_flat_dim]
+            offset += self.pc_flat_dim
+            pc_end = offset
+            pc = pc_flat.view(pc_flat.shape[0], self.pointnet_num_points, 3)
+            pc = pc.permute(0, 2, 1).contiguous()  # [B, 3, N]
+            pc_feat = self.point_encoder(pc)
+        else:
+            pc_start = offset
+            pc_feat = observations[:, offset:offset + self.pointnet_feature_dim]
+            offset += self.pointnet_feature_dim
+            pc_end = offset
+
+        tail_obs = observations[:, offset:]
 
         # 和真机对齐：对图像特征、点云特征分别做 L2 normalize
         if self.normalize_image_feature:
@@ -269,6 +380,8 @@ class ActorCritic(nn.Module):
     def train(self, mode: bool = True):
         super().train(mode)
         self._invalidate_encoded_obs_cache()
+        if self.use_resnet:
+            self._apply_resnet_train_eval_mode()
         if self.use_pointnet:
             self._apply_pointnet_train_eval_mode()
         return self

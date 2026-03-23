@@ -95,10 +95,12 @@ class PPO:
         self.policy = policy
         self.policy.to(self.device)
         # Create optimizer
-        if hasattr(self.policy, "point_encoder"):
-            pointnet_params = [p for p in self.policy.point_encoder.parameters() if p.requires_grad]
-            pointnet_param_ids = {id(p) for p in pointnet_params}
-            other_params = [p for p in self.policy.parameters() if id(p) not in pointnet_param_ids and p.requires_grad]
+        if hasattr(self.policy, "point_encoder") or hasattr(self.policy, "resnet_encoder"):
+            pointnet_params = [p for p in self.policy.point_encoder.parameters() if p.requires_grad] if hasattr(self.policy, "point_encoder") else []
+            resnet_params = [p for p in self.policy.resnet_encoder.parameters() if p.requires_grad] if hasattr(self.policy, "resnet_encoder") else []
+            special_param_ids = {id(p) for p in pointnet_params}
+            special_param_ids.update(id(p) for p in resnet_params)
+            other_params = [p for p in self.policy.parameters() if id(p) not in special_param_ids and p.requires_grad]
 
             param_groups = []
             if len(other_params) > 0:
@@ -106,6 +108,12 @@ class PPO:
                     "params": other_params,
                     "lr": learning_rate,
                     "lr_scale": 1.0,
+                })
+            if len(resnet_params) > 0:
+                param_groups.append({
+                    "params": resnet_params,
+                    "lr": learning_rate * 0.1,
+                    "lr_scale": 0.1,
                 })
             if len(pointnet_params) > 0:
                 param_groups.append({
